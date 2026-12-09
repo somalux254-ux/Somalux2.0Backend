@@ -14,6 +14,7 @@ import pastPaperExtractRoute from './routes/pastPaperExtractRoute.js';
 import firstPageExtractRoute from './routes/firstPageExtractRoute.js';
 import shareRoutes from './routes/shareRoutes.js';
 import bookUploadRoutes from './routes/bookUploadRoutes.js';
+import githubFolderImportRouter, { runGitHubBookSync } from './routes/githubFolderImport.js';
 import submissionRoutes from './routes/submissionRoutes.js';
 import userRoleRoutes from './routes/userRoleRoutes.js';
 import androidApkRoutes from './routes/androidApkRoutes.js';
@@ -28,7 +29,7 @@ const server = http.createServer(app);
 const PORT = Number(process.env.PORT || 5000);
 
 app.use(cors({ origin: true, credentials: true }));
-app.use(express.json({ limit: '50mb' }));
+app.use(express.json({ limit: '70mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -58,6 +59,7 @@ app.use('/api/past-papers', pastPaperExtractRoute);
 app.use('/api/past-papers', firstPageExtractRoute);
 app.use('/api', shareRoutes);
 app.use(bookUploadRoutes);
+app.use(githubFolderImportRouter);
 app.use(submissionRoutes);
 app.use(userRoleRoutes);
 app.use(androidApkRoutes);
@@ -118,5 +120,17 @@ wss.on('error', (err) => {
 server.listen(PORT, () => {
   console.log(`backend listening on http://localhost:${PORT}`);
 });
+
+if (global.supabaseAdmin) {
+  const runScheduledGitHubSync = () => {
+    runGitHubBookSync(null)
+      .then(result => console.log(`📚 GitHub books sync: ${result.imported} imported, ${result.skipped} skipped, ${result.scanErrors.length} scan notices`))
+      .catch(error => console.warn(`⚠️ GitHub books sync deferred: ${error.message}`));
+  };
+
+  setImmediate(runScheduledGitHubSync);
+  const githubSyncTimer = setInterval(runScheduledGitHubSync, 60 * 1000);
+  githubSyncTimer.unref?.();
+}
 
 export default app;
