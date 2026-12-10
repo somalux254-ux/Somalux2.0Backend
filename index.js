@@ -14,7 +14,7 @@ import pastPaperExtractRoute from './routes/pastPaperExtractRoute.js';
 import firstPageExtractRoute from './routes/firstPageExtractRoute.js';
 import shareRoutes from './routes/shareRoutes.js';
 import bookUploadRoutes from './routes/bookUploadRoutes.js';
-import githubFolderImportRouter, { runGitHubBookSync } from './routes/githubFolderImport.js';
+import githubFolderImportRouter from './routes/githubFolderImport.js';
 import submissionRoutes from './routes/submissionRoutes.js';
 import userRoleRoutes from './routes/userRoleRoutes.js';
 import androidApkRoutes from './routes/androidApkRoutes.js';
@@ -120,17 +120,5 @@ wss.on('error', (err) => {
 server.listen(PORT, () => {
   console.log(`backend listening on http://localhost:${PORT}`);
 });
-
-if (global.supabaseAdmin) {
-  const runScheduledGitHubSync = () => {
-    runGitHubBookSync(null)
-      .then(result => console.log(`📚 GitHub books sync: ${result.imported} imported, ${result.skipped} skipped, ${result.scanErrors.length} scan notices`))
-      .catch(error => console.warn(`⚠️ GitHub books sync deferred: ${error.message}`));
-  };
-
-  setImmediate(runScheduledGitHubSync);
-  const githubSyncTimer = setInterval(runScheduledGitHubSync, 60 * 1000);
-  githubSyncTimer.unref?.();
-}
 
 export default app;

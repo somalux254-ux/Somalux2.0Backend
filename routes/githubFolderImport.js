@@ -29,6 +29,16 @@ const ADMIN_EMAILS = new Set([
 let githubBookSyncInFlight = null;
 let lastGitHubBookSyncAt = 0;
 let lastGitHubBookSyncResult = null;
+let githubBookSyncStatus = {
+  status: 'idle',
+  phase: 'Idle',
+  scannedRepositories: 0,
+  candidateBooks: 0,
+  processedBooks: 0,
+  importedBooks: 0,
+  currentItem: '',
+  error: '',
+};
 
 const receiveFile = multer({
   storage: multer.memoryStorage(),
@@ -297,6 +307,18 @@ async function fetchAllSupabaseRows(table, columns, configureQuery = null) {
   return rows;
 }
 
+async function forEachWithConcurrency(items, concurrency, callback) {
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      await callback(items[index], index);
+    }
+  }));
+}
+
 async function extractBookCover(pdfBuffer) {
   const document = await getDocument({ data: new Uint8Array(pdfBuffer), useSystemFonts: true }).promise;
   try {
@@ -475,7 +497,7 @@ function publicSession(session) {
   };
 }
 
-export async function runGitHubBookSync(userId) {
+async function performGitHubBookSync(userId) {
   const candidates = [];
   const scanErrors = [];
   let skipped = 0;
@@ -504,6 +526,7 @@ export async function runGitHubBookSync(userId) {
       throw error;
     }
 
+    githubBookSyncStatus.phase = 'Scanning GitHub repositories';
     scanOwners: for (const { owner: sourceOwner, token } of sourceConfigs) {
       for (let page = 1; ; page += 1) {
         let repositories;
@@ -515,8 +538,10 @@ export async function runGitHubBookSync(userId) {
         }
         if (!repositories.length) break;
 
-        for (const repository of repositories) {
-          if (!repository.default_branch || /past[-_ ]?papers?|exam[-_ ]?papers?/i.test(repository.name)) continue;
+        await forEachWithConcurrency(repositories, 5, async repository => {
+          githubBookSyncStatus.currentItem = `${sourceOwner}/${repository.name}`;
+          githubBookSyncStatus.scannedRepositories += 1;
+          if (!repository.default_branch || /past[-_ ]?papers?|exam[-_ ]?papers?/i.test(repository.name)) return;
 
           try {
             const pdfFiles = await listGitHubPdfFiles(sourceOwner, repository.name, repository.default_branch, token);
@@ -534,10 +559,13 @@ export async function runGitHubBookSync(userId) {
           } catch (error) {
             scanErrors.push({ source: `${sourceOwner}/${repository.name}`, error: error.message });
           }
-        }
+        });
         if (repositories.length < 100) break;
       }
     }
+
+    githubBookSyncStatus.phase = 'Preparing book imports';
+    githubBookSyncStatus.currentItem = '';
 
     const existingRows = await fetchAllSupabaseRows(
       'books',
@@ -613,8 +641,12 @@ export async function runGitHubBookSync(userId) {
 
     let imported = 0;
     const failures = [];
+    githubBookSyncStatus.phase = 'Importing books';
+    githubBookSyncStatus.candidateBooks = candidates.length;
 
-    for (const book of candidates) {
+    await forEachWithConcurrency(candidates, 2, async book => {
+      githubBookSyncStatus.currentItem = `${book.repo}/${book.path}`;
+      try {
       const title = titleFromGitHubPath(book.path);
       const rawPdfUrl = `https://raw.githubusercontent.com/${encodeURIComponent(book.owner)}/${encodeURIComponent(book.repo)}/${encodeURIComponent(book.branch)}/${book.path.split('/').map(encodeURIComponent).join('/')}`;
       const categoryName = categoryNameFromGitHubBook(book);
@@ -628,22 +660,22 @@ export async function runGitHubBookSync(userId) {
             .eq('id', existingBook.id);
           if (updateCategoryError) {
             failures.push({ source: `${book.owner}/${book.repo}/${book.path}`, error: updateCategoryError.message });
-            continue;
+            return;
           }
         }
         skipped += 1;
         alreadyPresent += 1;
-        continue;
+        return;
       }
       if (!title) {
         skipped += 1;
         skippedInvalidPdf += 1;
-        continue;
+        return;
       }
       if (book.size > MAX_SYNC_BOOK_BYTES) {
         skipped += 1;
         skippedTooLarge += 1;
-        continue;
+        return;
       }
 
       let uploadedCover;
@@ -651,7 +683,7 @@ export async function runGitHubBookSync(userId) {
         const pdfBuffer = await fetchGitHubBlob(book.owner, book.repo, book.sha, book.token);
         if (pdfBuffer.length > MAX_SYNC_BOOK_BYTES || pdfBuffer.subarray(0, 5).toString() !== '%PDF-') {
           skipped += 1;
-          continue;
+          return;
         }
         const cover = await extractBookCover(pdfBuffer);
         const managedPaths = makeGitHubBookPaths(book.owner, book.repo, book.path);
@@ -680,11 +712,15 @@ export async function runGitHubBookSync(userId) {
         if (insertError) throw insertError;
         existingBooksByUrl.set(rawPdfUrl, { file_url: rawPdfUrl, category_id: categoryId });
         imported += 1;
+        githubBookSyncStatus.importedBooks = imported;
       } catch (error) {
         if (uploadedCover?.path) await deleteGitHubBookFile(uploadedCover.path).catch(() => {});
         failures.push({ source: `${book.owner}/${book.repo}/${book.path}`, error: error.message });
       }
-    }
+      } finally {
+        githubBookSyncStatus.processedBooks += 1;
+      }
+    });
 
     return { ok: true, scanned: candidates.length, imported, skipped, scanErrors, failures: failures.slice(0, 30) };
   } catch (error) {
@@ -693,31 +729,56 @@ export async function runGitHubBookSync(userId) {
   }
 }
 
+export function runGitHubBookSync(userId) {
+  if (githubBookSyncInFlight) return githubBookSyncInFlight;
+
+  githubBookSyncStatus = {
+    status: 'running',
+    phase: 'Starting GitHub sync',
+    scannedRepositories: 0,
+    candidateBooks: 0,
+    processedBooks: 0,
+    importedBooks: 0,
+    currentItem: '',
+    error: '',
+  };
+  const syncRequest = performGitHubBookSync(userId).then(result => {
+    lastGitHubBookSyncAt = Date.now();
+    lastGitHubBookSyncResult = result;
+    githubBookSyncStatus = { ...githubBookSyncStatus, status: 'complete', phase: 'Complete', currentItem: '', result };
+    return result;
+  }, error => {
+    githubBookSyncStatus = { ...githubBookSyncStatus, status: 'failed', phase: 'Failed', currentItem: '', error: error.message };
+    throw error;
+  });
+  const sharedRequest = syncRequest.finally(() => {
+    if (githubBookSyncInFlight === sharedRequest) githubBookSyncInFlight = null;
+  });
+  githubBookSyncInFlight = sharedRequest;
+  return sharedRequest;
+}
+
 router.post('/api/admin/github-folder-import/sync-books', requireRepoAdmin, async (req, res) => {
+  const forceRefresh = req.body?.forceRefresh === true;
+
   if (githubBookSyncInFlight) {
-    try {
-      return res.json(await githubBookSyncInFlight);
-    } catch (error) {
-      return res.status(error.statusCode || 500).json({ error: error.message, ...error.syncDetails });
-    }
+    return res.status(202).json(githubBookSyncStatus);
   }
 
-  if (lastGitHubBookSyncResult && Date.now() - lastGitHubBookSyncAt < GITHUB_BOOK_SYNC_TTL_MS) {
-    return res.json({ ...lastGitHubBookSyncResult, scanned: 0, imported: 0, cached: true });
+  if (!forceRefresh && lastGitHubBookSyncResult && Date.now() - lastGitHubBookSyncAt < GITHUB_BOOK_SYNC_TTL_MS) {
+    return res.json({
+      status: 'complete',
+      result: { ...lastGitHubBookSyncResult, scanned: 0, imported: 0, cached: true },
+    });
   }
 
   const syncRequest = runGitHubBookSync(req.repoAdmin.id);
-  githubBookSyncInFlight = syncRequest;
-  try {
-    const result = await syncRequest;
-    lastGitHubBookSyncAt = Date.now();
-    lastGitHubBookSyncResult = result;
-    return res.json(result);
-  } catch (error) {
-    return res.status(error.statusCode || 500).json({ error: error.message, ...error.syncDetails });
-  } finally {
-    if (githubBookSyncInFlight === syncRequest) githubBookSyncInFlight = null;
-  }
+  syncRequest.catch(() => {});
+  return res.status(202).json(githubBookSyncStatus);
+});
+
+router.get('/api/admin/github-folder-import/sync-books/status', requireRepoAdmin, (req, res) => {
+  return res.json(githubBookSyncStatus);
 });
 
 router.get('/api/admin/github-folder-import/accounts', requireRepoAdmin, (req, res) => {
