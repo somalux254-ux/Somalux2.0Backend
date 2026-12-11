@@ -217,9 +217,14 @@ async function githubRequest(url, options = {}) {
   const response = await fetch(url, options);
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
+    const details = Array.isArray(body.errors)
+      ? body.errors.map(item => typeof item === 'string'
+        ? item
+        : [item.resource, item.field, item.code, item.message].filter(Boolean).join(' ')).filter(Boolean).join('; ')
+      : '';
     const message = response.status === 401
       ? 'GitHub rejected the configured upload token. It may be invalid or expired.'
-      : (body.message || `GitHub request failed (${response.status}).`);
+      : [body.message, details].filter(Boolean).join(': ') || `GitHub request failed (${response.status}).`;
     const error = new Error(message);
     error.statusCode = response.status === 403 && /too many repositories|rate limit/i.test(body.message || '') ? 429 : response.status;
     throw error;
@@ -886,6 +891,20 @@ router.post('/api/admin/github-folder-import/sessions/:id/finalize', requireRepo
 
   void finalizeSession(session);
   return res.status(202).json(publicSession(session));
+});
+
+router.patch('/api/admin/github-folder-import/sessions/:id', requireRepoAdmin, (req, res) => {
+  const session = sessions.get(req.params.id);
+  if (!session || session.ownerId !== req.repoAdmin.id) return res.status(404).json({ error: 'Upload session not found.' });
+  if (session.status !== 'ready' || session.repoCreated) {
+    return res.status(409).json({ error: 'The repository name can only change after a creation failure and before the repository exists.' });
+  }
+
+  const repoName = normalizeRepoName(req.body?.repoName);
+  if (!repoName) return res.status(400).json({ error: 'Enter a valid GitHub repository name.' });
+  session.repoName = repoName;
+  session.error = null;
+  return res.json(publicSession(session));
 });
 
 router.get('/api/admin/github-folder-import/sessions/:id', requireRepoAdmin, (req, res) => {
