@@ -846,6 +846,7 @@ router.post('/api/admin/github-folder-import/sessions', requireRepoAdmin, async 
     sessions.set(id, session);
     return res.status(201).json(publicSession(session));
   } catch (error) {
+    console.error('[github-folder-import] Session creation failed:', error);
     return res.status(error.statusCode || 500).json({ error: error.message });
   }
 });
