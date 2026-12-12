@@ -1,18 +1,25 @@
 import express from 'express';
+import multer from 'multer';
 import path from 'path';
 import { randomUUID } from 'crypto';
 import { deleteGitHubBookFile, getGitHubBookUrl, uploadGitHubBookFile } from '../services/githubBookStorage.js';
+import { deleteGitHubPastPaperFile, getGitHubPastPaperUrl, uploadGitHubPastPaperFile } from '../services/githubPastPaperStorage.js';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { createCanvas } from '@napi-rs/canvas';
 
 const router = express.Router();
 const MAX_BOOK_SIZE = 50 * 1024 * 1024;
+const MAX_PAST_PAPER_SIZE = 50 * 1024 * 1024;
 const MAX_COVER_SIZE = 10 * 1024 * 1024;
 const signedUrlCaches = {
   books: new Map(),
   pastPapers: new Map(),
 };
 const coverCache = new Map();
+const receivePastPaperFile = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_PAST_PAPER_SIZE, files: 1 },
+}).single('file');
 
 function getBearerToken(req) {
   const header = req.headers.authorization || '';
@@ -68,6 +75,14 @@ function safeFileName(value, fallback) {
 
 function publicUrl(bucket, storagePath) {
   return global.supabaseAdmin.storage.from(bucket).getPublicUrl(storagePath).data.publicUrl;
+}
+
+function receivePastPaperUpload(req, res, next) {
+  receivePastPaperFile(req, res, error => {
+    if (!error) return next();
+    const status = error.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+    return res.status(status).json({ ok: false, error: status === 413 ? 'Past-paper files must be 50 MB or smaller' : error.message });
+  });
 }
 
 function getStoragePath(fileUrl, bucket) {
@@ -155,6 +170,11 @@ router.get('/api/elib/pastpapers/:paperId/signed-url', requireUser, async (req, 
   }
   if (!paper) return res.status(404).json({ ok: false, error: 'Past paper not found' });
 
+  const githubUrl = getGitHubPastPaperUrl(paper.file_path || paper.file_url);
+  if (githubUrl) {
+    return res.json({ ok: true, signedUrl: githubUrl, expiresIn: 3600 });
+  }
+
   const storagePath = getStoragePath(paper.file_path || paper.file_url, 'past-papers');
   if (!storagePath) return res.status(404).json({ ok: false, error: 'Past paper file is not available' });
 
@@ -170,6 +190,38 @@ router.get('/api/elib/pastpapers/:paperId/signed-url', requireUser, async (req, 
   signedUrlCaches.pastPapers.set(paperId, { signedUrl: data.signedUrl, expiresAt: Date.now() + 570000 });
   console.log('[signed-url] Past paper request completed', { paperId, durationMs: Date.now() - startedAt, expiresIn: 600 });
   return res.json({ ok: true, signedUrl: data.signedUrl, expiresIn: 600 });
+});
+
+router.post('/api/elib/pastpapers/upload-file', requireUser, receivePastPaperUpload, async (req, res) => {
+  if (!req.file) return res.status(400).json({ ok: false, error: 'A PDF file is required' });
+  const fileName = safeFileName(req.file.originalname, 'past-paper.pdf');
+  if (path.extname(fileName).toLowerCase() !== '.pdf') {
+    return res.status(400).json({ ok: false, error: 'Past-paper files must be PDF documents' });
+  }
+
+  try {
+    const uploaded = await uploadGitHubPastPaperFile({
+      fileName: `${randomUUID()}-${fileName}`,
+      buffer: req.file.buffer,
+    });
+    return res.json({ ok: true, ...uploaded });
+  } catch (error) {
+    return res.status(502).json({ ok: false, error: error.message });
+  }
+});
+
+router.delete('/api/elib/pastpapers/file', requireUser, requireContentAdmin, async (req, res) => {
+  const filePath = req.body?.filePath;
+  if (typeof filePath !== 'string' || !filePath.startsWith('github:past-papers/')) {
+    return res.status(400).json({ ok: false, error: 'A GitHub past-paper file path is required' });
+  }
+
+  try {
+    const deleted = await deleteGitHubPastPaperFile(filePath);
+    return res.json({ ok: true, deleted });
+  } catch (error) {
+    return res.status(502).json({ ok: false, error: error.message });
+  }
 });
 
 router.post('/api/elib/books/upload-file', requireUser, async (req, res) => {

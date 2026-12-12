@@ -1,5 +1,6 @@
 const GITHUB_API = 'https://api.github.com';
 const GITHUB_STORAGE_PREFIX = 'github:';
+const GITHUB_UPLOAD_TIMEOUT_MS = 90_000;
 
 function getRepositoryConfig() {
   const owner = process.env.GITHUB_BOOKS_OWNER || 'somalux254-ux';
@@ -85,6 +86,7 @@ export async function uploadGitHubBookFile({ filePath, buffer, contentType, mess
   const response = await fetch(getContentsUrl(config, filePath), {
     method: 'PUT',
     headers: { ...requestHeaders(config.token), 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(GITHUB_UPLOAD_TIMEOUT_MS),
     body: JSON.stringify({
       message,
       content: buffer.toString('base64'),

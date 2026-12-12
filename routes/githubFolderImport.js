@@ -5,12 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { createCanvas } from '@napi-rs/canvas';
-import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { deleteGitHubBookFile, uploadGitHubBookFile } from '../services/githubBookStorage.js';
 
 const router = express.Router();
 const GITHUB_API = 'https://api.github.com';
+const GITHUB_REQUEST_TIMEOUT_MS = 30_000;
+const GITHUB_FILE_TIMEOUT_MS = 90_000;
 const sessions = new Map();
 const MAX_FILE_BYTES = 95 * 1024 * 1024;
 const MAX_FOLDER_BYTES = 10 * 1024 * 1024 * 1024;
@@ -19,6 +18,7 @@ const MAX_SYNC_BOOK_BYTES = 95 * 1024 * 1024;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const GITHUB_BOOK_SYNC_TTL_MS = 60 * 1000;
 const DEFAULT_GITHUB_OWNER = 'somalux254-ux';
+const DEFAULT_PAST_PAPERS_OWNER = 'PaltechSomalux';
 const ADMIN_EMAILS = new Set([
   'campuslives254@gmail.com',
   'paltechsomalux@gmail.com',
@@ -55,12 +55,13 @@ function sendFile(req, res, next) {
 
 function getAllowedOwners() {
   const configured = process.env.GITHUB_FOLDER_IMPORT_ACCOUNTS;
+  const pastPapersOwner = process.env.GITHUB_PAST_PAPERS_OWNER?.trim() || DEFAULT_PAST_PAPERS_OWNER;
   const fallbackOwners = [
     process.env.GITHUB_FOLDER_IMPORT_DEFAULT_OWNER?.trim(),
     process.env.GITHUB_BOOKS_OWNER?.trim(),
     DEFAULT_GITHUB_OWNER,
   ].filter(Boolean);
-  const owners = (configured ? configured.split(',') : fallbackOwners)
+  const owners = [...(configured ? configured.split(',') : fallbackOwners), pastPapersOwner]
     .map(owner => owner.trim())
     .filter(owner => /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/.test(owner));
   return [...new Set(owners)];
@@ -214,7 +215,20 @@ function githubHeaders(token) {
 }
 
 async function githubRequest(url, options = {}) {
-  const response = await fetch(url, options);
+  let response;
+  try {
+    response = await fetch(url, {
+      ...options,
+      signal: options.signal || AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
+    });
+  } catch (error) {
+    if (error.name === 'TimeoutError' || error.name === 'AbortError') {
+      const timeoutError = new Error(`GitHub request timed out after ${GITHUB_REQUEST_TIMEOUT_MS / 1000} seconds.`);
+      timeoutError.statusCode = 504;
+      throw timeoutError;
+    }
+    throw error;
+  }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     const details = Array.isArray(body.errors)
@@ -224,6 +238,8 @@ async function githubRequest(url, options = {}) {
       : '';
     const message = response.status === 401
       ? 'GitHub rejected the configured upload token. It may be invalid or expired.'
+      : response.status === 403 && /resource not accessible by personal access token/i.test(body.message || '')
+        ? 'This token cannot create repositories. Use a classic GitHub personal access token with the public_repo scope for this public-repository importer; fine-grained tokens cannot authorize this operation.'
       : [body.message, details].filter(Boolean).join(': ') || `GitHub request failed (${response.status}).`;
     const error = new Error(message);
     error.statusCode = response.status === 403 && /too many repositories|rate limit/i.test(body.message || '') ? 429 : response.status;
@@ -232,10 +248,22 @@ async function githubRequest(url, options = {}) {
   return body;
 }
 
+async function retryGitHubRead(operation, attempts = 3) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      const retryable = !error.statusCode || error.statusCode === 429 || error.statusCode >= 500;
+      if (!retryable || attempt >= attempts - 1) throw error;
+      await new Promise(resolve => setTimeout(resolve, 750 * (2 ** attempt)));
+    }
+  }
+}
+
 async function listGitHubPdfFiles(owner, repo, branch, token) {
   const treeUrl = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees`;
   const headers = { headers: githubHeaders(token) };
-  const recursiveTree = await githubRequest(`${treeUrl}/${encodeURIComponent(branch)}?recursive=1`, headers);
+  const recursiveTree = await retryGitHubRead(() => githubRequest(`${treeUrl}/${encodeURIComponent(branch)}?recursive=1`, headers));
   if (!recursiveTree.truncated) {
     return (recursiveTree.tree || [])
       .filter(entry => entry.type === 'blob' && /\.pdf$/i.test(entry.path))
@@ -248,7 +276,7 @@ async function listGitHubPdfFiles(owner, repo, branch, token) {
   const pdfFiles = [];
   while (directories.length) {
     const directory = directories.pop();
-    const tree = await githubRequest(`${treeUrl}/${encodeURIComponent(directory.sha)}`, headers);
+    const tree = await retryGitHubRead(() => githubRequest(`${treeUrl}/${encodeURIComponent(directory.sha)}`, headers));
     if (tree.truncated) throw new Error(`GitHub returned a truncated directory tree at ${directory.path || '/'}.`);
 
     for (const entry of tree.tree || []) {
@@ -261,15 +289,6 @@ async function listGitHubPdfFiles(owner, repo, branch, token) {
     }
   }
   return pdfFiles;
-}
-
-function makeGitHubBookPaths(owner, repo, filePath) {
-  const sourceHash = createHash('sha256').update(`${owner}/${repo}/${filePath}`).digest('hex');
-  const fileName = path.posix.basename(filePath).replace(/[^a-zA-Z0-9._-]/g, '-').slice(-120);
-  return {
-    pdf: `books/github-sync/${owner}/${repo}/${sourceHash}-${fileName}`,
-    cover: `covers/github-sync/${owner}/${repo}/${sourceHash}.png`,
-  };
 }
 
 function titleFromGitHubPath(filePath) {
@@ -324,34 +343,8 @@ async function forEachWithConcurrency(items, concurrency, callback) {
   }));
 }
 
-async function extractBookCover(pdfBuffer) {
-  const document = await getDocument({ data: new Uint8Array(pdfBuffer), useSystemFonts: true }).promise;
-  try {
-    const page = await document.getPage(1);
-    const initialViewport = page.getViewport({ scale: 1 });
-    const scale = Math.min(1.6, 1200 / initialViewport.width, 1600 / initialViewport.height);
-    const viewport = page.getViewport({ scale });
-    const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
-    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-    return { buffer: canvas.toBuffer('image/png'), pageCount: document.numPages };
-  } finally {
-    await document.destroy();
-  }
-}
-
-async function fetchGitHubBlob(owner, repo, sha, token) {
-  const response = await fetch(`${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(sha)}`, {
-    headers: { ...githubHeaders(token), Accept: 'application/vnd.github.raw' },
-  });
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(body.message || `Could not download GitHub file (${response.status}).`);
-  }
-  return Buffer.from(await response.arrayBuffer());
-}
-
 async function listGitHubRepositories(owner, token, page) {
-  const query = `?per_page=100&page=${page}`;
+  const query = `&per_page=100&page=${page}`;
   try {
     return await githubRequest(
       `${GITHUB_API}/users/${encodeURIComponent(owner)}/repos?type=all${query}`,
@@ -401,14 +394,81 @@ async function createPublicRepository(session, config) {
     body: JSON.stringify({
       name: session.repoName,
       private: false,
-      visibility: 'public',
+      description: session.universityName
+        ? `SomaLux past-paper archive for ${session.universityName}: ${session.folderName}`
+        : `SomaLux book archive: ${session.folderName}`,
       auto_init: false,
-      description: `Personal book archive: ${session.folderName}`,
     }),
   });
   session.repoCreated = true;
   session.repoUrl = repository.html_url;
   session.remoteUrl = repository.clone_url;
+}
+
+async function registerPastPaperFiles(session, config) {
+  if (!session.universityId) return;
+  if (!global.supabaseAdmin) throw new Error('Supabase service is required to add papers to the selected university.');
+
+  const pdfPaths = [...session.files.keys()].filter(filePath => /\.pdf$/i.test(filePath));
+  const chunkSize = 100;
+  let insertedCount = 0;
+  for (let offset = 0; offset < pdfPaths.length; offset += chunkSize) {
+    const chunk = pdfPaths.slice(offset, offset + chunkSize);
+    const records = chunk.map(filePath => {
+      const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
+      const fileUrl = `https://raw.githubusercontent.com/${encodeURIComponent(config.owner)}/${encodeURIComponent(session.repoName)}/${encodeURIComponent(session.branch || 'main')}/${encodedPath}`;
+      const filename = path.posix.basename(filePath).replace(/\.pdf$/i, '');
+      const title = filename.replace(/[_-]+/g, ' ').trim() || 'Past Paper';
+      const timestamp = new Date().toISOString();
+      return {
+        title,
+        unit_code: '',
+        unit_name: title,
+        faculty: '',
+        file_url: fileUrl,
+        file_path: fileUrl,
+        year: null,
+        semester: '',
+        exam_type: 'Main',
+        university_id: session.universityId,
+        uploaded_by: session.ownerId,
+        created_at: timestamp,
+        updated_at: timestamp,
+      };
+    });
+    const fileUrls = records.map(record => record.file_url);
+    const { data: existing, error: existingError } = await global.supabaseAdmin
+      .from('past_papers')
+      .select('file_url, university_id')
+      .in('file_url', fileUrls);
+    if (existingError) throw new Error(`Could not check existing past papers: ${existingError.message}`);
+
+    const existingKeys = new Set((existing || []).map(record => `${record.university_id}:${record.file_url}`));
+    const missingRecords = records.filter(record => !existingKeys.has(`${record.university_id}:${record.file_url}`));
+    if (!missingRecords.length) continue;
+
+    const { error: insertError } = await global.supabaseAdmin.from('past_papers').insert(missingRecords);
+    if (insertError) throw new Error(`Could not add papers to ${session.universityName}: ${insertError.message}`);
+    insertedCount += missingRecords.length;
+  }
+
+  let movedFromBooksCount = 0;
+  for (let offset = 0; offset < pdfPaths.length; offset += chunkSize) {
+    const chunk = pdfPaths.slice(offset, offset + chunkSize);
+    const fileUrls = chunk.map(filePath => {
+      const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
+      return `https://raw.githubusercontent.com/${encodeURIComponent(config.owner)}/${encodeURIComponent(session.repoName)}/${encodeURIComponent(session.branch || 'main')}/${encodedPath}`;
+    });
+    const { data: matchingBooks, error: booksError } = await global.supabaseAdmin
+      .from('books')
+      .delete()
+      .in('file_url', fileUrls)
+      .select('id');
+    if (booksError) throw new Error(`Could not remove registered papers from Books: ${booksError.message}`);
+    movedFromBooksCount += matchingBooks?.length || 0;
+  }
+
+  return { insertedCount, movedFromBooksCount };
 }
 
 async function finalizeSession(session) {
@@ -468,10 +528,12 @@ async function finalizeSession(session) {
       if (status || !head) await runGit(session, ['commit', '-m', `Import ${session.folderName} folder`]);
 
       session.status = 'pushing';
-      await runGit(session, ['push', '--set-upstream', 'origin', 'main'], {
+      await runGit(session, ['-c', 'credential.helper=', 'push', '--set-upstream', 'origin', 'main'], {
         GIT_ASKPASS: askPassPath,
+        GIT_ASKPASS_REQUIRE: 'force',
         GITHUB_FOLDER_IMPORT_TOKEN: config.token,
       });
+      await registerPastPaperFiles(session, config);
     } finally {
       await fs.rm(askPassPath, { force: true });
     }
@@ -512,7 +574,11 @@ async function performGitHubBookSync(userId) {
 
   try {
     const sourceConfigs = [];
+    const booksOwner = String(process.env.GITHUB_BOOKS_OWNER || DEFAULT_GITHUB_OWNER).trim();
+    const pastPapersOwner = String(process.env.GITHUB_PAST_PAPERS_OWNER || DEFAULT_PAST_PAPERS_OWNER).trim();
     for (const owner of getAllowedOwners()) {
+      if (owner.toLowerCase() === pastPapersOwner.toLowerCase()
+        && owner.toLowerCase() !== booksOwner.toLowerCase()) continue;
       try {
         sourceConfigs.push(getConfig(owner));
       } catch (error) {
@@ -536,7 +602,7 @@ async function performGitHubBookSync(userId) {
       for (let page = 1; ; page += 1) {
         let repositories;
         try {
-          repositories = await listGitHubRepositories(sourceOwner, token, page);
+          repositories = await retryGitHubRead(() => listGitHubRepositories(sourceOwner, token, page));
         } catch (error) {
           scanErrors.push({ source: sourceOwner, error: error.message });
           break;
@@ -549,7 +615,7 @@ async function performGitHubBookSync(userId) {
           if (!repository.default_branch || /past[-_ ]?papers?|exam[-_ ]?papers?/i.test(repository.name)) return;
 
           try {
-            const pdfFiles = await listGitHubPdfFiles(sourceOwner, repository.name, repository.default_branch, token);
+            const pdfFiles = await retryGitHubRead(() => listGitHubPdfFiles(sourceOwner, repository.name, repository.default_branch, token));
             for (const entry of pdfFiles) {
               candidates.push({
                 owner: sourceOwner,
@@ -572,11 +638,24 @@ async function performGitHubBookSync(userId) {
     githubBookSyncStatus.phase = 'Preparing book imports';
     githubBookSyncStatus.currentItem = '';
 
-    const existingRows = await fetchAllSupabaseRows(
+    const registeredPastPaperRows = await fetchAllSupabaseRows(
+      'past_papers',
+      'file_url',
+      query => query.like('file_url', 'https://raw.githubusercontent.com/%'),
+    );
+    const registeredPastPaperUrls = new Set((registeredPastPaperRows || []).map(row => row.file_url));
+    const existingBookRows = await fetchAllSupabaseRows(
       'books',
       'id, file_url, category_id',
       query => query.or('file_url.like.https://raw.githubusercontent.com/%'),
     );
+    const duplicatePastPaperBooks = existingBookRows.filter(row => registeredPastPaperUrls.has(row.file_url));
+    for (let offset = 0; offset < duplicatePastPaperBooks.length; offset += 100) {
+      const ids = duplicatePastPaperBooks.slice(offset, offset + 100).map(row => row.id);
+      const { error: deleteError } = await global.supabaseAdmin.from('books').delete().in('id', ids);
+      if (deleteError) throw new Error(`Could not remove past papers from Books: ${deleteError.message}`);
+    }
+    const existingRows = existingBookRows.filter(row => !registeredPastPaperUrls.has(row.file_url));
     const existingBooksByUrl = new Map((existingRows || []).map(row => [row.file_url, row]));
     const categoryRows = await fetchAllSupabaseRows('categories', 'id, name');
     const categoryIdsByName = new Map((categoryRows || [])
@@ -656,6 +735,11 @@ async function performGitHubBookSync(userId) {
       const rawPdfUrl = `https://raw.githubusercontent.com/${encodeURIComponent(book.owner)}/${encodeURIComponent(book.repo)}/${encodeURIComponent(book.branch)}/${book.path.split('/').map(encodeURIComponent).join('/')}`;
       const categoryName = categoryNameFromGitHubBook(book);
       const categoryId = categoryIdsByName.get(normalizeCategoryName(categoryName)) || null;
+      if (registeredPastPaperUrls.has(rawPdfUrl)) {
+        skipped += 1;
+        alreadyPresent += 1;
+        return;
+      }
       const existingBook = existingBooksByUrl.get(rawPdfUrl);
       if (existingBook) {
         if (categoryId && String(existingBook.category_id || '') !== String(categoryId)) {
@@ -683,22 +767,7 @@ async function performGitHubBookSync(userId) {
         return;
       }
 
-      let uploadedCover;
       try {
-        const pdfBuffer = await fetchGitHubBlob(book.owner, book.repo, book.sha, book.token);
-        if (pdfBuffer.length > MAX_SYNC_BOOK_BYTES || pdfBuffer.subarray(0, 5).toString() !== '%PDF-') {
-          skipped += 1;
-          return;
-        }
-        const cover = await extractBookCover(pdfBuffer);
-        const managedPaths = makeGitHubBookPaths(book.owner, book.repo, book.path);
-        uploadedCover = await uploadGitHubBookFile({
-          filePath: managedPaths.cover,
-          buffer: cover.buffer,
-          contentType: 'image/png',
-          message: `Add cover for ${title}`,
-        });
-
         const { error: insertError } = await global.supabaseAdmin.from('books').insert({
           title,
           author: '',
@@ -706,20 +775,19 @@ async function performGitHubBookSync(userId) {
           isbn: '',
           year: null,
           language: '',
-          pages: cover.pageCount,
+          pages: 0,
           publisher: '',
           file_url: rawPdfUrl,
-          cover_image_url: uploadedCover.publicUrl,
+          cover_image_url: null,
           uploaded_by: userId,
           category_id: categoryId,
-          file_size: pdfBuffer.length,
+          file_size: book.size || 0,
         });
         if (insertError) throw insertError;
         existingBooksByUrl.set(rawPdfUrl, { file_url: rawPdfUrl, category_id: categoryId });
         imported += 1;
         githubBookSyncStatus.importedBooks = imported;
       } catch (error) {
-        if (uploadedCover?.path) await deleteGitHubBookFile(uploadedCover.path).catch(() => {});
         failures.push({ source: `${book.owner}/${book.repo}/${book.path}`, error: error.message });
       }
       } finally {
@@ -786,21 +854,110 @@ router.get('/api/admin/github-folder-import/sync-books/status', requireRepoAdmin
   return res.json(githubBookSyncStatus);
 });
 
-router.get('/api/admin/github-folder-import/accounts', requireRepoAdmin, (req, res) => {
+router.get('/api/admin/github-folder-import/accounts', requireRepoAdmin, async (req, res) => {
   const owners = getAllowedOwners();
+  const booksOwner = process.env.GITHUB_BOOKS_OWNER?.trim() || DEFAULT_GITHUB_OWNER;
+  const pastPapersOwner = process.env.GITHUB_PAST_PAPERS_OWNER?.trim() || DEFAULT_PAST_PAPERS_OWNER;
+  const accounts = await Promise.all(owners.map(async owner => {
+    const token = getFolderImportToken(owner).token;
+    const purpose = owner.toLowerCase() === pastPapersOwner.toLowerCase()
+      ? 'Past Papers'
+      : owner.toLowerCase() === booksOwner.toLowerCase() ? 'Books' : '';
+    if (!token) return { owner, purpose, configured: false, connected: false, connectionError: 'Upload token is not configured on the backend.' };
+
+    try {
+      const identity = await githubRequest('https://api.github.com/user', { headers: githubHeaders(token) });
+      const accountLogin = String(identity.login || '');
+      const connected = accountLogin.toLowerCase() === owner.toLowerCase();
+      return {
+        owner,
+        purpose,
+        configured: true,
+        connected,
+        accountLogin,
+        connectionError: connected ? '' : `Token belongs to ${accountLogin || 'another account'}, not ${owner}.`,
+      };
+    } catch (error) {
+      const connectionError = error.statusCode === 401
+        ? 'GitHub rejected this token. Check that it is active and try again.'
+        : 'Could not verify this GitHub token with GitHub. Try checking the connection again.';
+      return { owner, purpose, configured: true, connected: false, connectionError };
+    }
+  }));
   return res.json({
     defaultOwner: getDefaultOwner(),
-    accounts: owners.map(owner => ({
-      owner,
-      configured: Boolean(getFolderImportToken(owner).token),
-    })),
+    accounts,
   });
+});
+
+router.post('/api/admin/github-folder-import/register-existing-papers', requireRepoAdmin, async (req, res) => {
+  try {
+    const owner = String(req.body?.owner || '').trim();
+    const repoName = normalizeRepoName(req.body?.repoName);
+    const universityId = String(req.body?.universityId || '').trim();
+    if (!getAllowedOwners().includes(owner)) return res.status(400).json({ error: 'Select a configured GitHub account.' });
+    if (!repoName) return res.status(400).json({ error: 'Enter a valid repository name.' });
+    if (!universityId) return res.status(400).json({ error: 'Select a university.' });
+
+    const config = getConfig(owner);
+    const identity = await githubRequest('https://api.github.com/user', { headers: githubHeaders(config.token) });
+    if (String(identity.login || '').toLowerCase() !== owner.toLowerCase()) {
+      return res.status(400).json({ error: `The configured token belongs to ${identity.login || 'another account'}, not ${owner}.` });
+    }
+    const { data: university, error: universityError } = await global.supabaseAdmin
+      .from('universities')
+      .select('id, name')
+      .eq('id', universityId)
+      .eq('status', 'approved')
+      .maybeSingle();
+    if (universityError) return res.status(503).json({ error: 'Could not verify the selected university.' });
+    if (!university) return res.status(400).json({ error: 'The selected university is unavailable. Refresh and try again.' });
+
+    const repository = await githubRequest(`${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`, {
+      headers: githubHeaders(config.token),
+    });
+    if (String(repository.owner?.login || '').toLowerCase() !== owner.toLowerCase()) {
+      return res.status(400).json({ error: 'The repository is not owned by the selected Past Papers account.' });
+    }
+    const branch = repository.default_branch || 'main';
+    const pdfFiles = await listGitHubPdfFiles(owner, repoName, branch, config.token);
+    if (!pdfFiles.length) return res.status(404).json({ error: 'No PDF files were found in that repository.' });
+
+    const { insertedCount: registeredCount, movedFromBooksCount } = await registerPastPaperFiles({
+      ownerId: req.repoAdmin.id,
+      owner,
+      repoName,
+      branch,
+      universityId: university.id,
+      universityName: university.name,
+      files: new Map(pdfFiles.map(file => [file.path, file.size])),
+    }, config);
+    return res.json({ ok: true, repository: repository.html_url, university: university.name, pdfCount: pdfFiles.length, registeredCount, movedFromBooksCount });
+  } catch (error) {
+    return res.status(error.statusCode || 502).json({ error: error.message || 'Could not register repository papers.' });
+  }
 });
 
 router.post('/api/admin/github-folder-import/sessions', requireRepoAdmin, async (req, res) => {
   try {
     const owner = String(req.body?.owner || getDefaultOwner());
     getConfig(owner);
+    const pastPapersOwner = process.env.GITHUB_PAST_PAPERS_OWNER?.trim() || DEFAULT_PAST_PAPERS_OWNER;
+    const isPastPapersDestination = owner.toLowerCase() === pastPapersOwner.toLowerCase();
+    let university = null;
+    if (isPastPapersDestination) {
+      const universityId = String(req.body?.universityId || '').trim();
+      if (!universityId) return res.status(400).json({ error: 'Select a university for this past-paper folder.' });
+      const { data, error } = await global.supabaseAdmin
+        .from('universities')
+        .select('id, name')
+        .eq('id', universityId)
+        .eq('status', 'approved')
+        .maybeSingle();
+      if (error) return res.status(503).json({ error: 'Could not verify the selected university.' });
+      if (!data) return res.status(400).json({ error: 'The selected university is unavailable. Refresh the university list and try again.' });
+      university = data;
+    }
     const repoName = normalizeRepoName(req.body?.repoName);
     const folderName = String(req.body?.folderName || '').trim().slice(0, 200);
     const expectedFiles = Number(req.body?.fileCount);
@@ -833,6 +990,8 @@ router.post('/api/admin/github-folder-import/sessions', requireRepoAdmin, async 
       owner,
       repoName,
       folderName,
+      universityId: university?.id || null,
+      universityName: university?.name || '',
       expectedFiles,
       expectedBytes,
       uploadedBytes: 0,
