@@ -40,11 +40,29 @@ const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseAnonKey = process.env.SUPABASE_ANON_KEY;
 const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-if (supabaseUrl && supabaseServiceRoleKey) {
+function isUsableServiceRoleKey(value) {
+  if (!value) return false;
+  if (value.startsWith('sb_secret_')) return true;
+  if (!value.includes('.')) return false;
+  try {
+    const payloadPart = value.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const payload = JSON.parse(Buffer.from(payloadPart, 'base64').toString());
+    return payload.role === 'service_role';
+  } catch {
+    return false;
+  }
+}
+
+if (supabaseUrl && isUsableServiceRoleKey(supabaseServiceRoleKey)) {
   global.supabaseAdmin = createClient(supabaseUrl, supabaseServiceRoleKey, {
     auth: { persistSession: false }
   });
   console.log('✅ Supabase admin client initialized');
+} else if (supabaseUrl && supabaseAnonKey) {
+  global.supabaseAdmin = createClient(supabaseUrl, supabaseAnonKey, {
+    auth: { persistSession: false, autoRefreshToken: false }
+  });
+  console.warn('⚠️ Invalid or missing SUPABASE_SERVICE_ROLE_KEY; using anon-key fallback for database routes');
 } else {
   console.warn('⚠️ Supabase admin credentials missing; DB-backed routes will degrade gracefully');
 }
@@ -52,6 +70,9 @@ if (supabaseUrl && supabaseServiceRoleKey) {
 if (supabaseUrl && supabaseAnonKey) {
   global.supabase = createClient(supabaseUrl, supabaseAnonKey, {
     auth: { persistSession: true }
+  });
+  global.supabaseAuth = createClient(supabaseUrl, supabaseAnonKey, {
+    auth: { persistSession: false, autoRefreshToken: false }
   });
 }
 

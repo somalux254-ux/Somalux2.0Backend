@@ -11,8 +11,12 @@ async function requireContentAdmin(req, res, next) {
   const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : null;
   let authenticatedUser = null;
 
+  const authClient = global.supabaseAuth || global.supabaseAdmin;
+  if (!authClient) {
+    return res.status(503).json({ error: 'Supabase auth is not configured' });
+  }
   if (token) {
-    const { data, error } = await global.supabaseAdmin.auth.getUser(token);
+    const { data, error } = await authClient.auth.getUser(token);
     if (error) {
       console.warn('[requireContentAdmin] Invalid bearer token:', error.message || error);
     } else {
@@ -30,13 +34,29 @@ async function requireContentAdmin(req, res, next) {
   let query = global.supabaseAdmin
     .from('profiles')
     .select('id, role, is_active')
-    .in('role', ['admin', 'editor', 'moderator'])
+    .in('role', ['admin', 'editor', 'moderator', 'super_admin'])
     .eq('is_active', true)
     .limit(1);
 
   query = actorId ? query.eq('id', actorId) : query.ilike('email', actorEmail || '');
   const { data, error } = await query.maybeSingle();
-  if (error || !data) return res.status(403).json({ error: 'Administrator access required' });
+  if (error || !data) {
+    const configuredAdminEmails = [
+      ...(process.env.ADMIN_EMAILS || '').split(','),
+      'campuslives254@gmail.com',
+      'paltechsomalux@gmail.com',
+      'somalux254@gmail.com',
+      'eliblearning@gmail.com',
+    ]
+      .map((email) => email.trim().toLowerCase())
+      .filter(Boolean);
+    const normalizedActorEmail = String(actorEmail || '').trim().toLowerCase();
+    if (configuredAdminEmails.includes(normalizedActorEmail)) {
+      req.actor = { id: actorId || null, email: normalizedActorEmail, role: 'admin', is_active: true };
+      return next();
+    }
+    return res.status(403).json({ error: 'Administrator access required' });
+  }
 
   req.actor = data;
   next();
