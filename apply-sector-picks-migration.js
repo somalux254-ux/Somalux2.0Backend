@@ -28,7 +28,7 @@ const supabase = createClient(supabaseUrl, supabaseKey);
       process.exit(1);
     }
 
-    console.log('Top ten sector picks migration applied successfully.');
+    console.log('Top 25 sector picks migration applied successfully.');
   } catch (error) {
     console.error(`Migration failed: ${error.message}`);
     process.exit(1);

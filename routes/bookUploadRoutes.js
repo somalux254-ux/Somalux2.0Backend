@@ -299,14 +299,14 @@ router.get('/api/elib/books/:bookId/cover', async (req, res) => {
   try {
     const cached = coverCache.get(bookId);
     if (cached?.expiresAt > Date.now()) {
-      res.set('Content-Type', 'image/png');
+      res.set('Content-Type', cached.contentType || 'image/png');
       res.set('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
       return res.send(cached.buffer);
     }
 
     const { data: book, error } = await global.supabaseAdmin
       .from('books')
-      .select('title,author,file_url')
+      .select('title,author,file_url,cover_image_url')
       .eq('id', bookId)
       .maybeSingle();
     if (error) {
@@ -314,6 +314,25 @@ router.get('/api/elib/books/:bookId/cover', async (req, res) => {
     }
     fallbackTitle = book?.title || fallbackTitle;
     fallbackAuthor = book?.author || '';
+
+    if (book?.cover_image_url) {
+      const coverUrl = getGitHubBookUrl(book.cover_image_url) || book.cover_image_url;
+      if (/^https?:\/\//i.test(coverUrl)) {
+        const coverResponse = await fetch(coverUrl);
+        if (coverResponse.ok) {
+          const coverBuffer = Buffer.from(await coverResponse.arrayBuffer());
+          if (coverBuffer.length) {
+            const contentType = coverResponse.headers.get('content-type');
+            const responseContentType = contentType && /^image\//i.test(contentType) ? contentType : 'image/jpeg';
+            coverCache.set(bookId, { buffer: coverBuffer, contentType: responseContentType, expiresAt: Date.now() + 24 * 60 * 60 * 1000 });
+            res.set('Content-Type', responseContentType);
+            res.set('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+            return res.send(coverBuffer);
+          }
+        }
+      }
+    }
+
     if (!book?.file_url) {
       const fallbackBuffer = createTitledBookCover(fallbackTitle, fallbackAuthor);
       coverCache.set(bookId, { buffer: fallbackBuffer, expiresAt: Date.now() + 24 * 60 * 60 * 1000 });
