@@ -171,32 +171,17 @@ async function renderBookCoverBuffer(book) {
     throw error;
   }
 
-  let document;
-  try {
-    document = await getDocument({
-      url: pdfUrl,
-      rangeChunkSize: 64 * 1024,
-      disableStream: true,
-      disableAutoFetch: true,
-      useSystemFonts: true,
-    }).promise;
-  } catch (rangeError) {
-    const pdfResponse = await fetch(pdfUrl);
-    if (!pdfResponse.ok) throw new Error(`Book PDF download failed (${pdfResponse.status})`);
-    const pdfBuffer = Buffer.from(await pdfResponse.arrayBuffer());
-    if (!pdfBuffer.length) throw new Error('Book PDF is empty');
-    if (pdfBuffer.length > MAX_BOOK_SIZE) {
-      const error = new Error('Book PDF is too large to generate a cover');
-      error.statusCode = 413;
-      throw error;
-    }
-    try {
-      document = await getDocument({ data: new Uint8Array(pdfBuffer), useSystemFonts: true }).promise;
-    } catch (fullFetchError) {
-      throw new Error(fullFetchError.message || rangeError.message || 'Could not open the book PDF');
-    }
+  const pdfResponse = await fetch(pdfUrl, { signal: AbortSignal.timeout(90_000) });
+  if (!pdfResponse.ok) throw new Error(`Book PDF download failed (${pdfResponse.status})`);
+  const pdfBuffer = Buffer.from(await pdfResponse.arrayBuffer());
+  if (!pdfBuffer.length) throw new Error('Book PDF is empty');
+  if (pdfBuffer.length > MAX_BOOK_SIZE) {
+    const error = new Error('Book PDF is too large to generate a cover');
+    error.statusCode = 413;
+    throw error;
   }
 
+  const document = await getDocument({ data: new Uint8Array(pdfBuffer), useSystemFonts: true }).promise;
   try {
     const page = await document.getPage(1);
     const viewport = page.getViewport({ scale: 1.25 });
